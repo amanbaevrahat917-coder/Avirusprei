@@ -174,6 +174,135 @@ def _get_jsonbin_config():
 
 
 # ==========================================
+# УПРАВЛЕНИЕ ОБЛАЧНЫМ ХРАНИЛИЩЕМ (JSONBIN) И ПАРОЛЯМИ
+# ==========================================
+def _read_bin_raw() -> list[dict]:
+    url, headers = _get_jsonbin_config()
+    if not url or not headers:
+        return []
+    resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
+    resp.raise_for_status()
+    data = resp.json().get("record", [])
+    return data if isinstance(data, list) else []
+
+
+def _write_bin_raw(items: list[dict]):
+    url, headers = _get_jsonbin_config()
+    if not url or not headers:
+        return
+    payload = items if items else [{"init": True}]
+    resp = requests.put(url, headers=headers, json=payload, timeout=10)
+    resp.raise_for_status()
+
+
+def _clean_records(raw_data: list[dict]) -> list[dict]:
+    return [
+        r for r in raw_data
+        if isinstance(r, dict) and not r.get("init") and not r.get("_config")
+    ]
+
+
+@st.cache_data(ttl=15)
+def get_passwords() -> tuple[str, str]:
+    default_app_pass = get_secret("APP_PASSWORD", "seltfar2026")
+    default_admin_pass = get_secret("ADMIN_PASSWORD", "admin123")
+    try:
+        raw = _read_bin_raw()
+        for item in raw:
+            if isinstance(item, dict) and item.get("_config"):
+                app_p = str(item.get("app_password") or default_app_pass).strip()
+                adm_p = str(item.get("admin_password") or default_admin_pass).strip()
+                return app_p, adm_p
+    except Exception:
+        pass
+    return default_app_pass, default_admin_pass
+
+
+def update_passwords_in_db(new_app_pass: str, new_admin_pass: str) -> tuple[bool, str]:
+    url, headers = _get_jsonbin_config()
+    if not url or not headers:
+        return False, "JSONbin не подключён — смена пароля невозможна."
+    try:
+        raw = _read_bin_raw()
+        records = _clean_records(raw)
+        config_obj = {
+            "_config": True,
+            "app_password": new_app_pass.strip(),
+            "admin_password": new_admin_pass.strip(),
+            "updated_at": datetime.now().isoformat(),
+        }
+        _write_bin_raw([config_obj] + records)
+        get_passwords.clear()
+        return True, "Пароли успешно обновлены и сохранены."
+    except Exception as e:
+        return False, f"Ошибка сохранения паролей: {e}"
+
+
+def save_result_to_db(employee_name: str, scenario_key: str, score: int, evaluation: str, transcript: list[dict]):
+    rec_id = str(int(datetime.now().timestamp() * 1000))
+    record = {
+        "id": rec_id,
+        "created_at": datetime.now().isoformat(),
+        "employee_name": employee_name.strip() or "Без имени",
+        "scenario_key": scenario_key,
+        "scenario_title": SCENARIOS[scenario_key]["title"],
+        "score": score,
+        "evaluation": evaluation,
+        "transcript": transcript,
+    }
+
+    url, headers = _get_jsonbin_config()
+    if url and headers:
+        try:
+            raw = _read_bin_raw()
+            configs = [r for r in raw if isinstance(r, dict) and r.get("_config")]
+            current_list = _clean_records(raw)
+            current_list.insert(0, record)
+
+            _write_bin_raw(configs + current_list)
+            return True, "Результат сохранён в облако."
+        except Exception as e:
+            st.session_state.local_results.insert(0, {"id": f"local_{rec_id}", **record})
+            return False, f"Ошибка сохранения ({e}). Сохранено локально в текущей сессии."
+    else:
+        st.session_state.local_results.insert(0, {"id": f"local_{rec_id}", **record})
+        return False, "JSONbin не настроен. Сохранено локально в текущей сессии."
+
+
+def fetch_results_from_db():
+    url, headers = _get_jsonbin_config()
+    if url and headers:
+        try:
+            raw = _read_bin_raw()
+            return _clean_records(raw), None
+        except Exception as e:
+            return st.session_state.local_results, f"Не удалось загрузить данные: {e}"
+    return st.session_state.local_results, "Показаны локальные записи (JSONbin не настроен)."
+
+
+def delete_single_result(record_id):
+    if isinstance(record_id, str) and record_id.startswith("local_"):
+        st.session_state.local_results = [
+            r for r in st.session_state.local_results if r.get("id") != record_id
+        ]
+        return True, "Локальная запись удалена."
+
+    url, headers = _get_jsonbin_config()
+    if url and headers:
+        try:
+            raw = _read_bin_raw()
+            configs = [r for r in raw if isinstance(r, dict) and r.get("_config")]
+            current_list = _clean_records(raw)
+
+            updated_list = [r for r in current_list if str(r.get("id")) != str(record_id)]
+            _write_bin_raw(configs + updated_list)
+            return True, "Запись удалена."
+        except Exception as e:
+            return False, f"Ошибка удаления: {e}"
+    return False, "JSONbin не настроен."
+
+
+# ==========================================
 # ПРОМПТЫ (РОЛЬ ВРАЧА И ОЦЕНЩИК)
 # ==========================================
 def build_doctor_system_prompt(scenario_key: str) -> str:
@@ -253,86 +382,11 @@ def extract_score(eval_text: str) -> int:
 
 
 # ==========================================
-# РАБОТА С JSONBIN И ЛОКАЛЬНЫМ РЕЗЕРВОМ
-# ==========================================
-def _clean_records(raw_data) -> list[dict]:
-    if not isinstance(raw_data, list):
-        return []
-    return [r for r in raw_data if isinstance(r, dict) and not r.get("init")]
-
-
-def save_result_to_db(employee_name: str, scenario_key: str, score: int, evaluation: str, transcript: list[dict]):
-    rec_id = str(int(datetime.now().timestamp() * 1000))
-    record = {
-        "id": rec_id,
-        "created_at": datetime.now().isoformat(),
-        "employee_name": employee_name.strip() or "Без имени",
-        "scenario_key": scenario_key,
-        "scenario_title": SCENARIOS[scenario_key]["title"],
-        "score": score,
-        "evaluation": evaluation,
-        "transcript": transcript,
-    }
-
-    url, headers = _get_jsonbin_config()
-    if url and headers:
-        try:
-            get_resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
-            get_resp.raise_for_status()
-            current_list = _clean_records(get_resp.json().get("record", []))
-            current_list.insert(0, record)
-
-            put_resp = requests.put(url, headers=headers, json=current_list, timeout=10)
-            put_resp.raise_for_status()
-            return True, "Результат сохранён в облако."
-        except Exception as e:
-            st.session_state.local_results.insert(0, {"id": f"local_{rec_id}", **record})
-            return False, f"Ошибка сохранения ({e}). Сохранено локально в текущей сессии."
-    else:
-        st.session_state.local_results.insert(0, {"id": f"local_{rec_id}", **record})
-        return False, "JSONbin не настроен. Сохранено локально в текущей сессии."
-
-
-def fetch_results_from_db():
-    url, headers = _get_jsonbin_config()
-    if url and headers:
-        try:
-            resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
-            resp.raise_for_status()
-            data = _clean_records(resp.json().get("record", []))
-            return data, None
-        except Exception as e:
-            return st.session_state.local_results, f"Не удалось загрузить данные: {e}"
-    return st.session_state.local_results, "Показаны локальные записи (JSONbin не настроен)."
-
-
-def delete_single_result(record_id):
-    if isinstance(record_id, str) and record_id.startswith("local_"):
-        st.session_state.local_results = [
-            r for r in st.session_state.local_results if r.get("id") != record_id
-        ]
-        return True, "Локальная запись удалена."
-
-    url, headers = _get_jsonbin_config()
-    if url and headers:
-        try:
-            get_resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
-            get_resp.raise_for_status()
-            current_list = _clean_records(get_resp.json().get("record", []))
-
-            updated_list = [r for r in current_list if str(r.get("id")) != str(record_id)]
-            payload = updated_list if updated_list else [{"init": True}]
-            put_resp = requests.put(url, headers=headers, json=payload, timeout=10)
-            put_resp.raise_for_status()
-            return True, "Запись удалена."
-        except Exception as e:
-            return False, f"Ошибка удаления: {e}"
-    return False, "JSONbin не настроен."
-
-
-# ==========================================
 # ИНИЦИАЛИЗАЦИЯ SESSION STATE
 # ==========================================
+if "app_authenticated" not in st.session_state:
+    st.session_state.app_authenticated = False
+
 if "selected_scenario" not in st.session_state:
     st.session_state.selected_scenario = list(SCENARIOS.keys())[0]
 
@@ -365,6 +419,33 @@ def reset_dialog(scenario_key: str):
     ]
     st.session_state.evaluation_text = None
     st.session_state.visit_saved = False
+
+
+# ==========================================
+# ЭКРАН ВХОДА ПО ПАРОЛЮ
+# ==========================================
+app_pass_current, admin_pass_current = get_passwords()
+
+if not st.session_state.app_authenticated:
+    _, center_col, _ = st.columns([1, 1.4, 1])
+    with center_col:
+        st.title("💊 ИИ-тренажёр СП+ПИН")
+        st.caption("Введите пароль доступа для начала работы")
+        with st.form("login_form"):
+            pwd_input = st.text_input("Пароль", type="password", placeholder="Введите пароль...")
+            submitted = st.form_submit_button("Войти", type="primary", use_container_width=True)
+            if submitted:
+                if pwd_input.strip() == app_pass_current:
+                    st.session_state.app_authenticated = True
+                    st.rerun()
+                elif pwd_input.strip() == admin_pass_current:
+                    st.session_state.app_authenticated = True
+                    st.session_state.admin_authenticated = True
+                    st.session_state.admin_mode = True
+                    st.rerun()
+                else:
+                    st.error("Неверный пароль.")
+    st.stop()
 
 
 # ==========================================
@@ -412,21 +493,49 @@ with st.sidebar:
 # ПОЛНОЭКРАННАЯ ПАНЕЛЬ АДМИНИСТРАТОРА
 # ==========================================
 if st.session_state.admin_mode:
-    st.title("🔐 Панель администратора — результаты визитов")
-
-    admin_pass_secret = get_secret("ADMIN_PASSWORD", "admin123")
+    st.title("🔐 Панель администратора")
 
     if not st.session_state.admin_authenticated:
         col_a, _ = st.columns([1, 2])
         with col_a:
             entered = st.text_input("Введите пароль администратора", type="password")
             if st.button("Войти", type="primary"):
-                if entered == admin_pass_secret:
+                if entered.strip() == admin_pass_current:
                     st.session_state.admin_authenticated = True
                     st.rerun()
                 else:
                     st.error("Неверный пароль.")
         st.stop()
+
+    # Блок смены паролей
+    with st.expander("🔑 Настройки паролей доступа", expanded=False):
+        with st.form("change_passwords_form"):
+            p_col1, p_col2 = st.columns(2)
+            with p_col1:
+                new_app_pwd = st.text_input(
+                    "Пароль для входа сотрудников",
+                    value=app_pass_current,
+                    help="Этот пароль вводят медпредставители при открытии ссылки.",
+                )
+            with p_col2:
+                new_adm_pwd = st.text_input(
+                    "Пароль администратора",
+                    value=admin_pass_current,
+                    help="Пароль для входа в этот раздел и смены настроек.",
+                )
+
+            if st.form_submit_button("💾 Сохранить новые пароли", type="primary"):
+                if not new_app_pwd.strip() or not new_adm_pwd.strip():
+                    st.error("Пароли не могут быть пустыми.")
+                else:
+                    ok, msg = update_passwords_in_db(new_app_pwd, new_adm_pwd)
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+    st.subheader("📊 Результаты визитов")
 
     results, warning_msg = fetch_results_from_db()
     if warning_msg:
