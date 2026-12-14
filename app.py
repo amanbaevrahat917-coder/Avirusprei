@@ -2,9 +2,9 @@ import json
 import re
 from datetime import datetime
 import pandas as pd
+import requests
 import streamlit as st
 from openai import OpenAI
-from supabase import create_client, Client
 
 # ==========================================
 # НАСТРОЙКА СТРАНИЦЫ
@@ -140,11 +140,11 @@ SCENARIOS = {
 
 
 # ==========================================
-# ИНИЦИАЛИЗАЦИЯ КЛИЕНТОВ
+# ИНИЦИАЛИЗАЦИЯ КЛИЕНТОВ И СЕКРЕТОВ
 # ==========================================
 def get_secret(key: str, default: str = "") -> str:
     try:
-        return st.secrets.get(key, default)
+        return str(st.secrets.get(key, default)).strip()
     except Exception:
         return default
 
@@ -160,16 +160,17 @@ def get_openrouter_client() -> OpenAI | None:
     )
 
 
-@st.cache_resource
-def get_supabase_client() -> Client | None:
-    url = get_secret("SUPABASE_URL")
-    key = get_secret("SUPABASE_KEY")
-    if not url or not key:
-        return None
-    try:
-        return create_client(url, key)
-    except Exception:
-        return None
+def _get_jsonbin_config():
+    bin_id = get_secret("JSONBIN_BIN_ID")
+    api_key = get_secret("JSONBIN_API_KEY")
+    if not bin_id or not api_key:
+        return None, None
+    url = f"https://api.jsonbin.io/v3/b/{bin_id}"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Master-Key": api_key,
+    }
+    return url, headers
 
 
 # ==========================================
@@ -252,10 +253,13 @@ def extract_score(eval_text: str) -> int:
 
 
 # ==========================================
-# РАБОТА С SUPABASE И ЛОКАЛЬНЫМ РЕЗЕРВОМ
+# РАБОТА С JSONBIN И ЛОКАЛЬНЫМ РЕЗЕРВОМ
 # ==========================================
 def save_result_to_db(employee_name: str, scenario_key: str, score: int, evaluation: str, transcript: list[dict]):
+    rec_id = str(int(datetime.now().timestamp() * 1000))
     record = {
+        "id": rec_id,
+        "created_at": datetime.now().isoformat(),
         "employee_name": employee_name.strip() or "Без имени",
         "scenario_key": scenario_key,
         "scenario_title": SCENARIOS[scenario_key]["title"],
@@ -263,48 +267,39 @@ def save_result_to_db(employee_name: str, scenario_key: str, score: int, evaluat
         "evaluation": evaluation,
         "transcript": transcript,
     }
-    sb = get_supabase_client()
-    if sb is not None:
+
+    url, headers = _get_jsonbin_config()
+    if url and headers:
         try:
-            sb.table("spin_results").insert(record).execute()
-            return True, "Результат сохранён в базу данных."
+            get_resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
+            get_resp.raise_for_status()
+            current_list = get_resp.json().get("record", [])
+            if not isinstance(current_list, list):
+                current_list = []
+            current_list.insert(0, record)
+
+            put_resp = requests.put(url, headers=headers, json=current_list, timeout=10)
+            put_resp.raise_for_status()
+            return True, "Результат сохранён в облако."
         except Exception as e:
-            st.session_state.local_results.insert(
-                0,
-                {
-                    "id": f"local_{int(datetime.now().timestamp())}",
-                    "created_at": datetime.now().isoformat(),
-                    **record,
-                },
-            )
-            return False, f"Ошибка Supabase ({e}). Сохранено локально в текущей сессии."
+            st.session_state.local_results.insert(0, {"id": f"local_{rec_id}", **record})
+            return False, f"Ошибка сохранения ({e}). Сохранено локально в текущей сессии."
     else:
-        st.session_state.local_results.insert(
-            0,
-            {
-                "id": f"local_{int(datetime.now().timestamp())}",
-                "created_at": datetime.now().isoformat(),
-                **record,
-            },
-        )
-        return False, "Supabase не подключён. Результат сохранён локально в текущей сессии."
+        st.session_state.local_results.insert(0, {"id": f"local_{rec_id}", **record})
+        return False, "JSONbin не настроен. Сохранено локально в текущей сессии."
 
 
 def fetch_results_from_db():
-    sb = get_supabase_client()
-    if sb is not None:
+    url, headers = _get_jsonbin_config()
+    if url and headers:
         try:
-            resp = (
-                sb.table("spin_results")
-                .select("*")
-                .order("created_at", desc=True)
-                .limit(200)
-                .execute()
-            )
-            return resp.data or [], None
+            resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
+            resp.raise_for_status()
+            data = resp.json().get("record", [])
+            return (data if isinstance(data, list) else []), None
         except Exception as e:
-            return st.session_state.local_results, f"Не удалось загрузить из Supabase: {e}"
-    return st.session_state.local_results, "Показаны локальные записи (Supabase не настроен)."
+            return st.session_state.local_results, f"Не удалось загрузить данные: {e}"
+    return st.session_state.local_results, "Показаны локальные записи (JSONbin не настроен)."
 
 
 def delete_single_result(record_id):
@@ -314,14 +309,22 @@ def delete_single_result(record_id):
         ]
         return True, "Локальная запись удалена."
 
-    sb = get_supabase_client()
-    if sb is not None:
+    url, headers = _get_jsonbin_config()
+    if url and headers:
         try:
-            sb.table("spin_results").delete().eq("id", record_id).execute()
-            return True, "Запись удалена из базы данных."
+            get_resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
+            get_resp.raise_for_status()
+            current_list = get_resp.json().get("record", [])
+            if not isinstance(current_list, list):
+                current_list = []
+
+            updated_list = [r for r in current_list if str(r.get("id")) != str(record_id)]
+            put_resp = requests.put(url, headers=headers, json=updated_list, timeout=10)
+            put_resp.raise_for_status()
+            return True, "Запись удалена."
         except Exception as e:
-            return False, f"Ошибка удаления из Supabase: {e}"
-    return False, "Supabase не подключён."
+            return False, f"Ошибка удаления: {e}"
+    return False, "JSONbin не настроен."
 
 
 # ==========================================
@@ -508,7 +511,7 @@ if st.session_state.admin_mode:
                         st.markdown(f"**{role_label}:** {msg.get('content', '')}")
 
             st.markdown("---")
-            if st.button(f"🗑️ Удалить эту запись", key=f"del_{rec_id}"):
+            if st.button("🗑️ Удалить эту запись", key=f"del_{rec_id}"):
                 ok, msg_del = delete_single_result(rec_id)
                 if ok:
                     st.success(msg_del)
@@ -528,7 +531,7 @@ st.caption(
 )
 
 client = get_openrouter_client()
-model_name = get_secret("OPENROUTER_MODEL", "google/gemini-2.5-flash")
+model_name = get_secret("OPENROUTER_MODEL", "google/gemini-3.8-flash")
 
 if client is None:
     st.error("Не найден `OPENROUTER_API_KEY` в `st.secrets`. Добавьте ключ в настройках Streamlit.")
