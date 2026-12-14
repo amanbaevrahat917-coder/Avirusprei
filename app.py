@@ -186,7 +186,7 @@ def build_doctor_system_prompt(scenario_key: str) -> str:
 
 ЖЁСТКИЕ ПРАВИЛА ПОВЕДЕНИЯ:
 1. Ты ВСЕГДА остаёшься врачом ({s['doctor_name']}). НИКОГДА не говори от лица медпредставителя (МП), не продавай {s['drug']} и не задавай СПИН-вопросы пользователю.
-2. Отвечай живо, по-врачебному, коротко (1–3 предложения). Никаких сценарных ремарок в звёздочках (*вздыхает*, *кивает*).
+2. Отвечай живо, по-врачебному, законченными предложениями (1–3 предложения). Никаких сценарных ремарок в звёздочках (*вздыхает*, *кивает*).
 3. Не упоминай слова «СПИН», «сценарий», «этап», «тренажёр».
 4. Поведение по шагам:
    - Если МП задаёт ситуационный вопрос про твои назначения — спокойно назови {s['competitor']}.
@@ -255,6 +255,12 @@ def extract_score(eval_text: str) -> int:
 # ==========================================
 # РАБОТА С JSONBIN И ЛОКАЛЬНЫМ РЕЗЕРВОМ
 # ==========================================
+def _clean_records(raw_data) -> list[dict]:
+    if not isinstance(raw_data, list):
+        return []
+    return [r for r in raw_data if isinstance(r, dict) and not r.get("init")]
+
+
 def save_result_to_db(employee_name: str, scenario_key: str, score: int, evaluation: str, transcript: list[dict]):
     rec_id = str(int(datetime.now().timestamp() * 1000))
     record = {
@@ -273,9 +279,7 @@ def save_result_to_db(employee_name: str, scenario_key: str, score: int, evaluat
         try:
             get_resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
             get_resp.raise_for_status()
-            current_list = get_resp.json().get("record", [])
-            if not isinstance(current_list, list):
-                current_list = []
+            current_list = _clean_records(get_resp.json().get("record", []))
             current_list.insert(0, record)
 
             put_resp = requests.put(url, headers=headers, json=current_list, timeout=10)
@@ -295,8 +299,8 @@ def fetch_results_from_db():
         try:
             resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
             resp.raise_for_status()
-            data = resp.json().get("record", [])
-            return (data if isinstance(data, list) else []), None
+            data = _clean_records(resp.json().get("record", []))
+            return data, None
         except Exception as e:
             return st.session_state.local_results, f"Не удалось загрузить данные: {e}"
     return st.session_state.local_results, "Показаны локальные записи (JSONbin не настроен)."
@@ -314,12 +318,11 @@ def delete_single_result(record_id):
         try:
             get_resp = requests.get(f"{url}/latest", headers=headers, timeout=10)
             get_resp.raise_for_status()
-            current_list = get_resp.json().get("record", [])
-            if not isinstance(current_list, list):
-                current_list = []
+            current_list = _clean_records(get_resp.json().get("record", []))
 
             updated_list = [r for r in current_list if str(r.get("id")) != str(record_id)]
-            put_resp = requests.put(url, headers=headers, json=updated_list, timeout=10)
+            payload = updated_list if updated_list else [{"init": True}]
+            put_resp = requests.put(url, headers=headers, json=payload, timeout=10)
             put_resp.raise_for_status()
             return True, "Запись удалена."
         except Exception as e:
@@ -560,7 +563,7 @@ if prompt := st.chat_input("Напишите реплику врачу..."):
                     model=model_name,
                     messages=api_messages,
                     temperature=0.6,
-                    max_tokens=300,
+                    max_tokens=1000,
                 )
                 reply = response.choices[0].message.content.strip()
             except Exception as e:
@@ -596,7 +599,7 @@ with c1:
                         model=model_name,
                         messages=[{"role": "user", "content": eval_prompt}],
                         temperature=0.2,
-                        max_tokens=1200,
+                        max_tokens=2500,
                     )
                     eval_text = eval_resp.choices[0].message.content.strip()
                     score = extract_score(eval_text)
